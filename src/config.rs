@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::Path;
+use url::{Host, Url};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -30,15 +31,18 @@ pub fn parse_env_file_content(content: &str) -> HashMap<String, String> {
         let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
         if let Some((k, v)) = line.split_once('=') {
             let key = k.trim();
-            let mut val = v.trim();
-            if ((val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\'')))
-                && val.len() >= 2
-            {
-                val = &val[1..val.len() - 1];
-            }
+            let val = v.trim();
+            let val = if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                // Undo the double-quoted EnvironmentFile escaping used by install.sh.
+                inner.replace("\\\"", "\"").replace("\\\\", "\\")
+            } else {
+                val.strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .unwrap_or(val)
+                    .to_string()
+            };
             if !key.is_empty() {
-                map.insert(key.to_string(), val.to_string());
+                map.insert(key.to_string(), val);
             }
         }
     }
@@ -64,6 +68,30 @@ pub fn normalize_endpoint(raw: &str) -> String {
     }
 }
 
+fn validate_endpoint(endpoint: &str, allow_insecure_http: bool) -> Result<(), String> {
+    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+        return Err("endpoint must start with http:// or https://".into());
+    }
+    let url = Url::parse(endpoint).map_err(|e| format!("invalid endpoint: {e}"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("endpoint must be a base URL without credentials, query or fragment".into());
+    }
+    let loopback = match url.host() {
+        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => return Err("endpoint must include a host".into()),
+    };
+    if url.scheme() == "http" && !loopback && !allow_insecure_http {
+        return Err("non-loopback HTTP exposes the token. Use HTTPS or explicitly set --allow-insecure-http (KOMARI_STEAL_ALLOW_INSECURE_HTTP=true)".into());
+    }
+    Ok(())
+}
+
 pub fn print_help() {
     println!(
         "\
@@ -76,7 +104,8 @@ USAGE:
 
 OPTIONS:
   -e, --endpoint <URL>     Komari base URL (env: KOMARI_STEAL_ENDPOINT)
-  -t, --token <TOKEN>      Plugin ingest token (env: KOMARI_STEAL_TOKEN)
+      --allow-insecure-http  Permit non-loopback HTTP (KOMARI_STEAL_ALLOW_INSECURE_HTTP=true)
+  -t, --token <TOKEN>      Prefer KOMARI_STEAL_TOKEN or --env-file to avoid exposing argv
   -u, --uuid <UUID>        Komari node UUID (env: KOMARI_STEAL_UUID)
   -n, --name <NAME>        Node hostname/alias (env: KOMARI_STEAL_NAME)
   -i, --interval <SEC>     Report interval in seconds, 5..3600 (default: 15)
@@ -115,6 +144,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<AgentConfig>, String> {
     let mut mode_str = "run".to_string();
     let mut env_file: Option<String> = None;
     let mut endpoint: Option<String> = None;
+    let mut allow_insecure_http = None;
     let mut token: Option<String> = None;
     let mut uuid: Option<String> = None;
     let mut name: Option<String> = None;
@@ -142,6 +172,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<AgentConfig>, String> {
                 i += 1;
                 endpoint = Some(args.get(i).ok_or("--endpoint requires a value")?.clone());
             }
+            "--allow-insecure-http" => allow_insecure_http = Some("true".to_string()),
             "-t" | "--token" => {
                 i += 1;
                 token = Some(args.get(i).ok_or("--token requires a value")?.clone());
@@ -218,16 +249,12 @@ pub fn parse_args(args: &[String]) -> Result<Option<AgentConfig>, String> {
     let name_val = get_val(name, "KOMARI_STEAL_NAME").unwrap_or_else(default_hostname);
 
     let interval = interval_sec
-        .or_else(|| {
-            get_val(None, "KOMARI_STEAL_INTERVAL").and_then(|s| s.parse::<u64>().ok())
-        })
+        .or_else(|| get_val(None, "KOMARI_STEAL_INTERVAL").and_then(|s| s.parse::<u64>().ok()))
         .unwrap_or(15)
         .clamp(5, 3600);
 
     let timeout = timeout_sec
-        .or_else(|| {
-            get_val(None, "KOMARI_STEAL_TIMEOUT").and_then(|s| s.parse::<u64>().ok())
-        })
+        .or_else(|| get_val(None, "KOMARI_STEAL_TIMEOUT").and_then(|s| s.parse::<u64>().ok()))
         .unwrap_or(10)
         .clamp(2, 60);
 
@@ -242,9 +269,12 @@ pub fn parse_args(args: &[String]) -> Result<Option<AgentConfig>, String> {
         if endpoint_val.is_empty() {
             return Err("missing --endpoint / KOMARI_STEAL_ENDPOINT".to_string());
         }
-        if !endpoint_val.starts_with("http://") && !endpoint_val.starts_with("https://") {
-            return Err("endpoint must start with http:// or https://".to_string());
-        }
+        let allow_http = get_val(allow_insecure_http, "KOMARI_STEAL_ALLOW_INSECURE_HTTP")
+            .map(|s| s.parse::<bool>())
+            .transpose()
+            .map_err(|_| "KOMARI_STEAL_ALLOW_INSECURE_HTTP must be true or false")?
+            .unwrap_or(false);
+        validate_endpoint(&endpoint_val, allow_http)?;
         if token_val.is_empty() {
             return Err("missing --token / KOMARI_STEAL_TOKEN".to_string());
         }
@@ -272,14 +302,22 @@ mod tests {
 KOMARI_STEAL_ENDPOINT="https://komari.example.com/"
 export KOMARI_STEAL_TOKEN='abc123'
 KOMARI_STEAL_INTERVAL=20
+KOMARI_STEAL_NAME="a \"quoted\" alias\\"
 "#;
         let map = parse_env_file_content(raw);
         assert_eq!(
             map.get("KOMARI_STEAL_ENDPOINT").map(String::as_str),
             Some("https://komari.example.com/")
         );
-        assert_eq!(map.get("KOMARI_STEAL_TOKEN").map(String::as_str), Some("abc123"));
-        assert_eq!(map.get("KOMARI_STEAL_INTERVAL").map(String::as_str), Some("20"));
+        assert_eq!(
+            map.get("KOMARI_STEAL_TOKEN").map(String::as_str),
+            Some("abc123")
+        );
+        assert_eq!(
+            map.get("KOMARI_STEAL_INTERVAL").map(String::as_str),
+            Some("20")
+        );
+        assert_eq!(map["KOMARI_STEAL_NAME"], "a \"quoted\" alias\\");
     }
 
     #[test]
@@ -295,14 +333,83 @@ KOMARI_STEAL_INTERVAL=20
     }
 
     #[test]
+    fn allows_https_and_loopback_http_by_default() {
+        for endpoint in [
+            "https://komari.example.com/base",
+            "http://127.0.0.1:25774",
+            "http://127.0.0.2",
+            "http://localhost",
+            "http://LOCALHOST:8080/path",
+            "http://[::1]",
+            "http://[::1]:25774/base",
+        ] {
+            assert_eq!(validate_endpoint(endpoint, false), Ok(()), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn non_loopback_http_requires_opt_in() {
+        for endpoint in [
+            "http://komari.example.com",
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com",
+            "http://192.168.1.1:25774",
+            "http://[2001:db8::1]",
+        ] {
+            assert!(validate_endpoint(endpoint, false).is_err(), "{endpoint}");
+            assert!(validate_endpoint(endpoint, true).is_ok(), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn opt_in_does_not_allow_invalid_base_urls() {
+        for endpoint in [
+            "ftp://localhost",
+            "https://",
+            "http://localhost:bad",
+            "http://localhost@example.com",
+            "https://example.com/?q=test",
+            "https://example.com/#fragment",
+        ] {
+            assert!(validate_endpoint(endpoint, true).is_err(), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn cli_allows_explicit_http_opt_in_for_push() {
+        let args = [
+            "agent",
+            "once",
+            "--push",
+            "--endpoint",
+            "http://example.com",
+            "--allow-insecure-http",
+            "--token",
+            "dummy",
+        ]
+        .map(String::from);
+        assert!(parse_args(&args).unwrap().is_some());
+    }
+
+    #[test]
     fn env_file_precedence_and_empty_env_fallback() {
         // Explicit --env-file overrides process env, while CLI still wins
         assert_eq!(
-            resolve_layered(None, Some("from-file".into()), Some("from-env".into()), true),
+            resolve_layered(
+                None,
+                Some("from-file".into()),
+                Some("from-env".into()),
+                true
+            ),
             Some("from-file".into())
         );
         assert_eq!(
-            resolve_layered(Some("from-cli".into()), Some("from-file".into()), Some("from-env".into()), true),
+            resolve_layered(
+                Some("from-cli".into()),
+                Some("from-file".into()),
+                Some("from-env".into()),
+                true
+            ),
             Some("from-cli".into())
         );
         // Empty process env var must not mask file value even when prefer_file=false

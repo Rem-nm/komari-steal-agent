@@ -26,7 +26,11 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn build_payload<'a>(cfg: &'a AgentConfig, m: StealMetrics, interval_sec: u64) -> ReportPayload<'a> {
+pub fn build_payload<'a>(
+    cfg: &'a AgentConfig,
+    m: StealMetrics,
+    interval_sec: u64,
+) -> ReportPayload<'a> {
     ReportPayload {
         uuid: cfg.uuid.as_deref(),
         name: &cfg.name,
@@ -52,6 +56,8 @@ pub struct Reporter {
 impl Reporter {
     pub fn new(cfg: &AgentConfig) -> Self {
         let agent = ureq::AgentBuilder::new()
+            // Only send credentials to the configured endpoint.
+            .redirects(0)
             .timeout_connect(Duration::from_secs(cfg.timeout_sec.min(10)))
             .timeout(Duration::from_secs(cfg.timeout_sec))
             .build();
@@ -75,6 +81,9 @@ impl Reporter {
         match resp {
             Ok(r) => {
                 let status = r.status();
+                if !(200..300).contains(&status) {
+                    return Err(format!("unexpected HTTP {status} (redirects disabled)"));
+                }
                 let body = r.into_string().unwrap_or_default();
                 let snippet: String = body.chars().take(160).collect();
                 Ok(format!("HTTP {status}: {snippet}"))
@@ -84,9 +93,11 @@ impl Reporter {
                 let snippet: String = body.chars().take(160).collect();
                 Err(format!("HTTP {code}: {snippet}"))
             }
-            Err(ureq::Error::Transport(t)) => {
-                Err(format!("transport error ({:?}): {}", t.kind(), t.message().unwrap_or("request failed")))
-            }
+            Err(ureq::Error::Transport(t)) => Err(format!(
+                "transport error ({:?}): {}",
+                t.kind(),
+                t.message().unwrap_or("request failed")
+            )),
         }
     }
 }

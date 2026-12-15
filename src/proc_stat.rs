@@ -95,23 +95,23 @@ pub fn read_proc_stat() -> Result<CpuTimes, String> {
     parse_proc_stat(&content)
 }
 
-pub fn compute_metrics(prev: CpuTimes, curr: CpuTimes) -> StealMetrics {
-    let d_user = curr.user.saturating_sub(prev.user);
-    let d_nice = curr.nice.saturating_sub(prev.nice);
-    let d_sys = curr.system.saturating_sub(prev.system);
-    let d_idle = curr.idle.saturating_sub(prev.idle);
-    let d_iowait = curr.iowait.saturating_sub(prev.iowait);
-    let d_irq = curr.irq.saturating_sub(prev.irq);
-    let d_softirq = curr.softirq.saturating_sub(prev.softirq);
-    let d_steal = curr.steal.saturating_sub(prev.steal);
-
-    let d_active = d_user
-        .saturating_add(d_nice)
-        .saturating_add(d_sys)
-        .saturating_add(d_irq)
-        .saturating_add(d_softirq)
-        .saturating_add(d_steal);
-    let d_total = d_active.saturating_add(d_idle).saturating_add(d_iowait);
+pub fn compute_metrics(baseline: &mut CpuTimes, curr: CpuTimes) -> Option<StealMetrics> {
+    // Advance even when a counter reset invalidates this window.
+    let prev = std::mem::replace(baseline, curr);
+    let delta = CpuTimes {
+        user: curr.user.checked_sub(prev.user)?,
+        nice: curr.nice.checked_sub(prev.nice)?,
+        system: curr.system.checked_sub(prev.system)?,
+        idle: curr.idle.checked_sub(prev.idle)?,
+        iowait: curr.iowait.checked_sub(prev.iowait)?,
+        irq: curr.irq.checked_sub(prev.irq)?,
+        softirq: curr.softirq.checked_sub(prev.softirq)?,
+        steal: curr.steal.checked_sub(prev.steal)?,
+        cores: curr.cores,
+    };
+    let d_steal = delta.steal;
+    let d_active = delta.active();
+    let d_total = delta.total();
 
     let steal_pct = if d_total > 0 {
         round2((d_steal as f64) * 100.0 / (d_total as f64))
@@ -142,14 +142,14 @@ pub fn compute_metrics(prev: CpuTimes, curr: CpuTimes) -> StealMetrics {
         0.0
     };
 
-    StealMetrics {
+    Some(StealMetrics {
         steal_pct,
         total_used_pct,
         steal_of_active_pct,
         boot_steal_pct,
         boot_steal_of_active_pct,
         cores: curr.cores,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -180,9 +180,9 @@ cpu1 600 50 300 4250 100 5 10 185 0 0
 
     #[test]
     fn computes_steal_and_active_share() {
-        let t1 = parse_proc_stat(SAMPLE_1).unwrap();
+        let mut t1 = parse_proc_stat(SAMPLE_1).unwrap();
         let t2 = parse_proc_stat(SAMPLE_2).unwrap();
-        let m = compute_metrics(t1, t2);
+        let m = compute_metrics(&mut t1, t2).unwrap();
         // Deltas: user=200, sys=100, steal=200 -> active=500; idle=500 -> total=1000
         assert_eq!(m.steal_pct, 20.0);
         assert_eq!(m.total_used_pct, 50.0);
@@ -193,9 +193,35 @@ cpu1 600 50 300 4250 100 5 10 185 0 0
     }
 
     #[test]
+    fn any_counter_rollback_discards_window_and_rebuilds_baseline() {
+        let first = parse_proc_stat(SAMPLE_1).unwrap();
+        let second = parse_proc_stat(SAMPLE_2).unwrap();
+        for i in 0..8 {
+            let mut baseline = first;
+            let counters = [
+                &mut baseline.user,
+                &mut baseline.nice,
+                &mut baseline.system,
+                &mut baseline.idle,
+                &mut baseline.iowait,
+                &mut baseline.irq,
+                &mut baseline.softirq,
+                &mut baseline.steal,
+            ];
+            *counters[i] += 1;
+            assert_eq!(compute_metrics(&mut baseline, first), None);
+            assert_eq!(baseline, first);
+            let metrics = compute_metrics(&mut baseline, second).unwrap();
+            assert_eq!(metrics.steal_pct, 20.0);
+            assert_eq!(baseline, second);
+        }
+    }
+
+    #[test]
     fn handles_zero_delta_safely() {
-        let t1 = parse_proc_stat(SAMPLE_1).unwrap();
-        let m = compute_metrics(t1, t1);
+        let mut t1 = parse_proc_stat(SAMPLE_1).unwrap();
+        let t2 = t1;
+        let m = compute_metrics(&mut t1, t2).unwrap();
         assert_eq!(m.steal_pct, 0.0);
         assert_eq!(m.total_used_pct, 0.0);
         assert_eq!(m.steal_of_active_pct, 0.0);

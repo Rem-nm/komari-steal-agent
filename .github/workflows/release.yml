@@ -45,6 +45,8 @@ jobs:
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test --locked
+          bash -n install.sh
+          bash tests/install.sh
 
       - name: Build release binary
         env:

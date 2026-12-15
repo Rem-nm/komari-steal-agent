@@ -12,6 +12,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+fn report_delay_secs(interval: u64, consecutive_failures: u32) -> u64 {
+    // Double after each failure, up to 16 times the normal interval.
+    interval.saturating_mul(1 << consecutive_failures.min(4))
+}
+
 fn sleep_interruptible(total: Duration, running: &AtomicBool) {
     let deadline = Instant::now() + total;
     while running.load(Ordering::Relaxed) {
@@ -45,7 +50,7 @@ fn main() -> ExitCode {
 
     match cfg.mode {
         Mode::Once { sample_sec, push } => {
-            let t1 = match read_proc_stat() {
+            let mut t1 = match read_proc_stat() {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("[komari-steal-agent] {e}");
@@ -63,7 +68,10 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let metrics = compute_metrics(t1, t2);
+            let Some(metrics) = compute_metrics(&mut t1, t2) else {
+                eprintln!("[komari-steal-agent] CPU counter decreased, discarding sample");
+                return ExitCode::FAILURE;
+            };
             let payload = build_payload(&cfg, metrics, sample_sec);
             match serde_json::to_string_pretty(&payload) {
                 Ok(s) => println!("{s}"),
@@ -111,7 +119,7 @@ fn main() -> ExitCode {
                     first = false;
                     2
                 } else {
-                    cfg.interval_sec
+                    report_delay_secs(cfg.interval_sec, consecutive_failures)
                 };
                 sleep_interruptible(Duration::from_secs(wait_secs), &running);
                 if !running.load(Ordering::Relaxed) {
@@ -127,8 +135,10 @@ fn main() -> ExitCode {
                 };
                 let actual_interval = last_sample_at.elapsed().as_secs().max(1);
                 last_sample_at = Instant::now();
-                let metrics = compute_metrics(prev, curr);
-                prev = curr;
+                let Some(metrics) = compute_metrics(&mut prev, curr) else {
+                    eprintln!("[komari-steal-agent] CPU counter decreased, baseline reset");
+                    continue;
+                };
 
                 let payload = build_payload(&cfg, metrics, actual_interval);
                 match rep.send(&payload) {
@@ -144,7 +154,8 @@ fn main() -> ExitCode {
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         if consecutive_failures <= 3 || consecutive_failures % 10 == 0 {
                             eprintln!(
-                                "[komari-steal-agent] report failed (#{consecutive_failures}): {e}"
+                                "[komari-steal-agent] report failed (#{consecutive_failures}): {e}, retry in {}s",
+                                report_delay_secs(cfg.interval_sec, consecutive_failures)
                             );
                         }
                     }
@@ -154,5 +165,20 @@ fn main() -> ExitCode {
             eprintln!("[komari-steal-agent] stopped gracefully");
             ExitCode::SUCCESS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_delay_doubles_and_stays_capped() {
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, u32::MAX].map(|n| report_delay_secs(15, n)),
+            [15, 30, 60, 120, 240, 240, 240]
+        );
+        assert_eq!(report_delay_secs(3600, u32::MAX), 16 * 3600);
+        assert_eq!(report_delay_secs(3600, 0), 3600);
     }
 }
