@@ -1,6 +1,6 @@
 [package]
 name = "komari-steal-agent"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.82"
 description = "Ultra-lightweight Rust CPU Steal (st) collector agent for Komari Monitor"
